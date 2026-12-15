@@ -114,10 +114,6 @@ All scripts use the `data/` paths above by default and accept command-line optio
         └── README.md
 ```
 
-## Benchmark
-
-The embedding models, LLM correctors and evaluation results of the study are reported in the accompanying paper.
-
 ## Computational environment
 
 | Module | Python | PyTorch | transformers |
