@@ -9,7 +9,7 @@ A medical concept-normalization pipeline for mapping informal, noisy, misspelled
 ```text
 Raw medical text
         ↓
-Optional LLM-based correction
+LLM-based correction
         ↓
 SapBERT embedding
         ↓
