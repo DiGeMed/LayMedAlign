@@ -124,6 +124,3 @@ All scripts use the `data/` paths above by default and accept command-line optio
 
 The index was built on an NVIDIA A100 GPU.
 
-## License
-
-The license for this repository will be added before release.
