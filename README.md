@@ -122,5 +122,5 @@ All scripts use the `data/` paths above by default and accept command-line optio
 | `embedding_index` | 3.10.18 | 1.13.1 | 4.36.2 |
 | `normalization` | 3.10.18 | 2.4.0+cu121 | 4.57.6 |
 
-The index was built on an NVIDIA A100 GPU.
+All computational experiments were conducted on an NVIDIA A100 GPU.
 
