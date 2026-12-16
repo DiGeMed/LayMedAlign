@@ -17,6 +17,9 @@ Usage:
 
   # Enable LLM correction
   python src/normalization/mcn.py --query "headache" --qwen
+
+  # Concepts together with their SNOMED CT codes
+  python src/normalization/mcn.py --query "headache" --vocab concept snomed
 """
 
 import os
@@ -27,6 +30,7 @@ import ast
 import json
 import re
 import string
+import textwrap
 import time
 import unicodedata
 from typing import List, Optional
@@ -65,69 +69,85 @@ LLM_SYSTEM_MSG = (
     "3. Do NOT diagnose, speculate, or name medications. "
     "4. Do NOT add new symptoms. "
     "5. Prefer terminology suitable for UMLS / SNOMED matching. "
-    "6. Output exactly one short phrase and nothing else."
+    "6. Output exactly one short phrase and nothing else. "
+    "7. If the input contains a recognized medical term, preserve it exactly as is. "
+    "Do NOT simplify it."
 )
 
 # ─────────────────────────── UMLS VOCAB MAP ─────────────────────────
+CONCEPT = "concept"                   # concept-level (CUI) search
+
+# Every source vocabulary (SAB) in the English UMLS 2025AA index.
+UMLS_SABS = """
+    AIR ALT AOD AOT ATC BI CCC CCPSS CCS CCSR_ICD10CM CCSR_ICD10PCS CDCREC CDT
+    CHV COSTAR CPM CPT CSP CST CVX DDB DRUGBANK DSM-5 DXP FMA GO GS HCDT HCPCS
+    HCPT HGNC HL7V2.5 HL7V3.0 HPO ICD10 ICD10AE ICD10AM ICD10AMAE ICD10CM
+    ICD10PCS ICD9CM ICF ICF-CY ICNP ICPC ICPC2EENG ICPC2ICD10ENG ICPC2P JABL
+    LCH LCH_NW LNC MCM MDR MED-RT MEDCIN MEDLINEPLUS MMSL MMX MSH MTH MTHCMSFRF
+    MTHICD9 MTHICPC2EAE MTHICPC2ICD10AE MTHMST MTHSPL MVX NANDA-I NCBI NCI NDDF
+    NEU NIC NOC NUCCHCPT OMIM OMS ORPHANET PCDS PDQ PNDS PPAC PSY QMR RAM RCD
+    RCDAE RCDSA RCDSY RXNORM SNM SNMI SNOMEDCT_US SNOMEDCT_VET SOP SPN SRC ULT
+    UMD USP USPMG UWDA VANDF WHO
+""".split()
+
+# Everyday names. Capitals, spaces, hyphens and underscores are ignored,
+# so "ICD-10-CM", "icd10cm" and "icd_10_cm" are the same.
 VOCAB_ALIASES: dict[str, str] = {
-    # SNOMED CT
-    "snomed":       "SNOMEDCT_US",
-    "snomedct":     "SNOMEDCT_US",
-    "snomedct_us":  "SNOMEDCT_US",
-    # Human Phenotype Ontology
-    "hpo":          "HPO",
-    "hp":           "HPO",
-    # ICD-10
-    "icd10":        "ICD10CM",
-    "icd10cm":      "ICD10CM",
-    "icd-10":       "ICD10CM",
-    "icd-10-cm":    "ICD10CM",
-    # ICD-10 Procedure Coding System
-    "icd10pcs":     "ICD10PCS",
-    "icd-10-pcs":   "ICD10PCS",
-    # ICD-9
-    "icd9":         "ICD9CM",
-    "icd9cm":       "ICD9CM",
-    "icd-9":        "ICD9CM",
-    "icd-9-cm":     "ICD9CM",
-    # RxNorm
-    "rxnorm":       "RXNORM",
-    "rx":           "RXNORM",
-    # LOINC
-    "loinc":        "LNC",
-    "lnc":          "LNC",
-    # OMIM
-    "omim":         "OMIM",
-    # MeSH
-    "mesh":         "MSH",
-    "msh":          "MSH",
-    # NCI Thesaurus
-    "nci":          "NCI",
-    "ncit":         "NCI",
-    # Gene Ontology
-    "go":           "GO",
-    # Concept-level search (passthrough — return all vocabs)
-    "concept":      None,
+    "concept":       CONCEPT,
+    "cui":           CONCEPT,
+    "snomed":        "SNOMEDCT_US",
+    "snomedct":      "SNOMEDCT_US",
+    "snomedvet":     "SNOMEDCT_VET",
+    "meddra":        "MDR",
+    "hp":            "HPO",
+    "icd10":         "ICD10CM",
+    "icd10who":      "ICD10",
+    "icd9":          "ICD9CM",
+    "rx":            "RXNORM",
+    "loinc":         "LNC",
+    "mesh":          "MSH",
+    "ncit":          "NCI",
+    "geneontology":  "GO",
+    "orpha":         "ORPHANET",
+    "ncbitaxonomy":  "NCBI",
+    "taxonomy":      "NCBI",
+    "readcodes":     "RCD",
+    "ctv3":          "RCD",
+    "whoart":        "WHO",
+    "nanda":         "NANDA-I",
+    "hl7":           "HL7V3.0",
+    "metathesaurus": "MTH",
 }
 
 
-def resolve_vocabs(raw: list[str]) -> set[str] | None:
-    resolved: set[str] = set()
+def _vocab_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+_VOCAB_LOOKUP = {_vocab_key(sab): sab for sab in UMLS_SABS}
+_VOCAB_LOOKUP.update(VOCAB_ALIASES)
+
+
+def resolve_vocabs(raw: list[str]) -> list[str]:
+    """Turn the names given to --vocab into UMLS names, in the order typed."""
+    resolved: list[str] = []
     for v in raw:
-        key = v.lower().strip()
-        if key not in VOCAB_ALIASES:
-            if v.isupper():
-                resolved.add(v)
-            else:
-                print(f"[ERROR] Unrecognised vocabulary: {v!r}")
-                print(f"        Known aliases: {', '.join(sorted(VOCAB_ALIASES))}")
-                raise SystemExit(1)
-        else:
-            sab = VOCAB_ALIASES[key]
-            if sab is None:
-                return None
-            resolved.add(sab)
-    return resolved or None
+        sab = _VOCAB_LOOKUP.get(_vocab_key(v))
+        if sab is None:
+            raise SystemExit(
+                f"[ERROR] Unknown vocabulary: {v!r}\n"
+                "        Common names: concept, snomed, meddra, icd10, icd9, hpo, mesh,\n"
+                "        loinc, rxnorm, omim, nci, go, cpt. Run with --help for the full list."
+            )
+        if sab not in resolved:
+            resolved.append(sab)
+    return resolved
+
+
+def split_vocabs(vocabs: list[str] | None) -> tuple[bool, list[str]]:
+    """(concept-level search?, vocabularies whose codes are wanted)"""
+    sabs = [v for v in vocabs or [] if v != CONCEPT]
+    return len(sabs) == 0 or CONCEPT in vocabs, sabs
 
 
 # ─────────────────────────── THREADING ──────────────────────────────
@@ -143,7 +163,7 @@ IDX_PATH       = os.path.join(_REPO_DIR, "data", "indexes", "SapBERT", "SapBERT.
 META_PATH      = os.path.join(_REPO_DIR, "data", "indexes", "SapBERT", "SapBERT.parquet")
 
 # ─────────────────────────── TUI FILTER ─────────────────────────────
-ENABLE_TUI_FILTER = True
+ENABLE_TUI_FILTER = False
 ALLOWED_TUIS = {
     # Activities
     "T052", "T064", "T057",
@@ -406,7 +426,7 @@ def passes_tui_filter(row: dict) -> bool:
     return bool(tuis and tuis & ALLOWED_TUIS)
 
 
-def get_codes(sab: dict, vocabs: set[str] | None) -> list[str]:
+def get_codes(sab: dict, vocabs: list[str] | None) -> list[str]:
     if not isinstance(sab, dict):
         return []
     if vocabs:
@@ -418,6 +438,21 @@ def get_codes(sab: dict, vocabs: set[str] | None) -> list[str]:
     for v in sab.values():
         out.extend(_coerce_list(v))
     return out
+
+
+_cui_rows = None
+
+
+def concept_codes(cui: str, sabs: list[str]) -> dict[str, list[str]]:
+    """All codes of a concept in each vocabulary, from every term of that concept."""
+    global _cui_rows
+    if _cui_rows is None:
+        _cui_rows = _meta_df.groupby("cui").indices
+    terms = [_meta_df["sab_codes"].iat[i] for i in _cui_rows.get(cui, [])]
+    return {
+        v: list(dict.fromkeys(c for sab in terms for c in get_codes(sab, [v])))
+        for v in sabs
+    }
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -440,7 +475,7 @@ _NEGATION_MAP = {
 def normalize_negations(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"['`]", "'", text)
+    text = re.sub(r"[`´‘’ʼ′]", "'", text)
     text = re.sub(r"\bca\s*n't\b", "cannot", text)
     text = re.sub(r"\bwo\s*n't\b", "will not", text)
     text = re.sub(r"\b(\w+)\s*n't\b", r"\1 not", text)
@@ -486,10 +521,11 @@ def embed_batch(texts: list[str]) -> np.ndarray:
 def _process_raw_hits(
     scores: np.ndarray,
     indices: np.ndarray,
-    vocabs: set[str] | None,
+    vocabs: list[str] | None,
 ) -> list[dict]:
-    if vocabs:
-        code_map: dict[str, dict] = {}
+    concept, sabs = split_vocabs(vocabs)
+    if not concept:
+        code_map: dict[tuple[str, str], dict] = {}
         for score, rid in zip(scores, indices):
             if rid < 0 or rid >= len(_meta_df) or score < SCORE_THRESHOLD:
                 continue
@@ -499,16 +535,16 @@ def _process_raw_hits(
             sab = row.get("sab_codes", {})
             if not isinstance(sab, dict):
                 sab = parse_sab_codes(sab)
-            codes = get_codes(sab, vocabs)
+            codes = [(v, str(c)) for v in sabs for c in get_codes(sab, [v])]
             if not codes:
                 continue
             sc    = float(score)
             pname = str(row.get("term", "") or "").strip() or None
             cui   = str(row.get("cui", "") or "").strip() or None
-            for code in codes:
-                c = str(code)
-                if c not in code_map or sc > code_map[c]["best_score"]:
-                    code_map[c] = {"code": c, "best_score": sc, "best_term": pname, "cui": cui}
+            for key in codes:
+                if key not in code_map or sc > code_map[key]["best_score"]:
+                    code_map[key] = {"vocab": key[0], "code": key[1], "best_score": sc,
+                                     "best_term": pname, "cui": cui}
         return sorted(code_map.values(), key=lambda h: -h["best_score"])
 
     else:
@@ -542,17 +578,19 @@ def _build_output_rows(
     query_llm: str,
     query_fixed: str,
     hits: list[dict],
-    vocabs: set[str] | None,
+    vocabs: list[str] | None,
     topk: int = DEFAULT_TOPK,
 ) -> list[dict]:
     """
     Long-format output — one row per hit.
+    The vocab column names the vocabulary of each code. With "concept" plus
+    other vocabularies, each concept gets one extra column of codes per vocabulary.
     Now carries query_llm (post-LLM, pre-normalisation text) alongside
     query_original and query_normalized, matching qwen2_7b_norm_fast.py output.
     """
-    vocab_label = SEP.join(sorted(vocabs)) if vocabs else "concept"
-    id_key      = "code" if vocabs else "cui"
-    rows        = []
+    concept, sabs = split_vocabs(vocabs)
+    id_key        = "cui" if concept else "code"
+    rows          = []
 
     for rank, h in enumerate(hits[:topk], 1):
         row = {
@@ -560,12 +598,15 @@ def _build_output_rows(
             "query_original":   query_original  if rank == 1 else "",
             "query_llm":        query_llm       if rank == 1 else "",
             "query_normalized": query_fixed     if rank == 1 else "",
-            "vocab":            vocab_label     if rank == 1 else "",
+            "vocab":            h["vocab"] if not concept else CONCEPT if rank == 1 else "",
             "rank":             rank,
             id_key:             h.get(id_key) or None,
             "term":             h.get("best_term") or None,
             "score":            round(h["best_score"], 4),
         }
+        if concept and sabs:
+            codes = concept_codes(h["cui"], sabs)
+            row.update({v: SEP.join(codes[v]) for v in sabs})
         rows.append(row)
 
     return rows
@@ -575,21 +616,52 @@ def _build_output_rows(
 # MAIN PROCESSING FUNCTION
 # ════════════════════════════════════════════════════════════════════
 
+def read_input(input_file: str, colname: str) -> pd.DataFrame:
+    """Read the CSV or Excel file and check that it has queries to search."""
+    if not os.path.isfile(input_file):
+        raise SystemExit(f"[ERROR] File not found: {input_file}")
+
+    is_csv = input_file.lower().endswith(".csv")
+    try:
+        df = (pd.read_csv if is_csv else pd.read_excel)(input_file, dtype=object)
+    except UnicodeDecodeError:
+        raise SystemExit(
+            f"[ERROR] {input_file} is not saved as UTF-8.\n"
+            "        In Excel, save it as \"CSV UTF-8 (Comma delimited)\" or as .xlsx."
+        )
+    except Exception as exc:
+        reason = f" ({str(exc).strip().splitlines()[0]})" if is_csv and str(exc).strip() else ""
+        raise SystemExit(
+            f"[ERROR] Could not read {input_file}{reason}.\n"
+            "        Use a comma-separated .csv file or an Excel .xlsx file."
+        )
+
+    df.columns = df.columns.astype(str)
+    if colname not in df.columns:
+        raise SystemExit(
+            f"[ERROR] Column {colname!r} is not in {input_file}.\n"
+            f"        Available columns: {', '.join(df.columns)}\n"
+            "        Pass one of these with --header."
+        )
+    if empty_rows(df[colname]).all():
+        raise SystemExit(f"[ERROR] Column {colname!r} in {input_file} has no text to search.")
+    return df
+
+
+def empty_rows(col: pd.Series) -> pd.Series:
+    return col.isna() | (col.astype(str).str.strip() == "")
+
+
 def process_file(
-    input_file: str,
+    df: pd.DataFrame,
     colname: str,
     output_file: str,
     overfetch: int = BATCH_OVERFETCH,
-    vocabs: set[str] | None = None,
+    vocabs: list[str] | None = None,
     topk: int = DEFAULT_TOPK,
 ) -> pd.DataFrame:
 
-    df = (
-        pd.read_csv(input_file, dtype=object)
-        if input_file.lower().endswith(".csv")
-        else pd.read_excel(input_file, dtype=object)
-    )
-
+    empty = empty_rows(df[colname])
     output_rows: list[dict] = []
     total_chunks = (len(df) + CHUNK_SIZE - 1) // CHUNK_SIZE
 
@@ -598,9 +670,9 @@ def process_file(
         chunk = df.iloc[chunk_start : chunk_start + CHUNK_SIZE]
 
         items = [
-            (idx, raw)
-            for idx, row in chunk.iterrows()
-            if (raw := str(row.get(colname, "")).strip())
+            (idx, str(raw).strip())
+            for idx, raw in chunk[colname].items()
+            if not empty[idx]
         ]
         if not items:
             continue
@@ -649,9 +721,18 @@ def process_file(
             except Exception as exc:
                 print(f"[WARN] Failed on {query_original!r}: {exc}")
 
-    out_df = pd.DataFrame(output_rows)
+    concept, sabs = split_vocabs(vocabs)
+    out_df = pd.DataFrame(output_rows, columns=[
+        "input_row_index", "query_original", "query_llm", "query_normalized", "vocab",
+        "rank", "cui" if concept else "code", "term", "score", *(sabs if concept else []),
+    ])
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
     out_df.to_csv(output_file, index=False)
+    if empty.any():
+        skipped = [str(i) for i in df.index[empty]]
+        shown   = ", ".join(skipped[:20]) + (", ..." if len(skipped) > 20 else "")
+        print(f"[INFO] {len(skipped)} of {len(df)} rows were empty and were skipped "
+              f"(input_row_index: {shown})")
     print(f"[INFO] Exported {len(out_df)} rows → {output_file}")
     return out_df
 
@@ -662,6 +743,7 @@ def process_file(
 
 _SAB_LABELS: dict[str, str] = {
     "SNOMEDCT_US": "SNOMED Code",
+    "MDR":         "MedDRA Code",
     "HPO":         "HPO Code",
     "ICD10CM":     "ICD-10 Code",
     "ICD10PCS":    "ICD-10 PCS Code",
@@ -675,45 +757,46 @@ _SAB_LABELS: dict[str, str] = {
 }
 
 
-def _id_column_header(vocabs: set[str] | None) -> str:
-    if not vocabs:
-        return "CUI"
-    if len(vocabs) == 1:
-        sab = next(iter(vocabs))
-        return _SAB_LABELS.get(sab, f"{sab} Code")
-    labels = [_SAB_LABELS.get(s, s) for s in sorted(vocabs)]
-    return "/".join(labels)[:20]
+def _id_column_header(vocabs: list[str] | None) -> str:
+    concept, sabs = split_vocabs(vocabs)
+    if concept:
+        return "CUI" if not sabs else "CUI / Codes"
+    return _SAB_LABELS.get(sabs[0], f"{sabs[0]} Code") if len(sabs) == 1 else "Code"
 
 
-def _print_hits(hits: list[dict], vocabs: set[str] | None, topk: int,
+def _print_hits(hits: list[dict], vocabs: list[str] | None, topk: int,
                 query_original: str = "", query_llm: str = "",
                 query_norm: str = "") -> None:
     if not hits:
         print("\n  [no results]\n")
         return
 
-    sliced      = hits[:topk]
-    W           = 84
-    vocab_label = ", ".join(sorted(vocabs)) if vocabs else "concept"
+    sliced        = hits[:topk]
+    concept, sabs = split_vocabs(vocabs)
+    vocab_label   = ", ".join(vocabs) if vocabs else CONCEPT
 
     w_rank  = 4
+    w_vocab = 15 if sabs else 0       # Vocabulary column, not needed for CUIs alone
     w_score = 8
     w_id    = 20
-    w_term  = W - w_rank - w_score - w_id - 13
+    w_term  = 39
+    W       = w_rank + w_score + w_id + w_term + 13 + (w_vocab + 3 if sabs else 0)
 
     id_header = _id_column_header(vocabs)
 
     def divider(left="├", mid="┼", right="┤", fill="─"):
         return (
             left + fill * (w_rank  + 2) + mid
+                 + (fill * (w_vocab + 2) + mid if sabs else "")
                  + fill * (w_id    + 2) + mid
                  + fill * (w_term  + 2) + mid
                  + fill * (w_score + 2) + right
         )
 
-    def row_line(rank, score, id_val, term):
+    def row_line(rank, vocab, score, id_val, term):
         return (
             f"│ {rank:<{w_rank}} │"
+            + (f" {vocab:<{w_vocab}} │" if sabs else "") +
             f" {id_val:<{w_id}} │"
             f" {term:<{w_term}} │"
             f" {score:<{w_score}} │"
@@ -730,25 +813,27 @@ def _print_hits(hits: list[dict], vocabs: set[str] | None, topk: int,
     if query_norm:
         print(f"│{'  Normalized: ' + query_norm:<{W-2}}│")
     print(divider("├", "┬", "┤"))
-    print(row_line("#", "Score", id_header, "Best Matching Term"))
+    print(row_line("#", "Vocabulary", "Score", id_header, "Best Matching Term"))
     print(divider())
 
     for i, h in enumerate(sliced):
         rank   = str(i + 1)
         score  = f"{h['best_score']:.2f}"
-        id_val = h.get("code") if vocabs else h.get("cui", "—")
+        id_val = h.get("cui") if concept else h.get("code")
         term   = (h.get("best_term") or "—")[:w_term]
-        print(row_line(rank, score, id_val or "—", term))
+        print(row_line(rank, CONCEPT if concept else h["vocab"], score, id_val or "—", term))
+        if concept and sabs:
+            w_codes = w_id + w_term + w_score + 6
+            for v, codes in concept_codes(h["cui"], sabs).items():
+                for n, line in enumerate(textwrap.wrap(", ".join(codes), w_codes) or ["—"]):
+                    print(f"│ {'':<{w_rank}} │ {v if n == 0 else '':<{w_vocab}} │ {line:<{w_codes}} │")
 
-    print("└" + "─" * (w_rank + 2) + "┴"
-                + "─" * (w_id + 2)    + "┴"
-                + "─" * (w_term + 2)  + "┴"
-                + "─" * (w_score + 2) + "┘")
+    print(divider("└", "┴", "┘"))
     print()
 
 
 def _save_prompt(hits: list[dict], query_original: str, query_llm: str,
-                 query_fixed: str, vocabs: set[str] | None, topk: int) -> None:
+                 query_fixed: str, vocabs: list[str] | None, topk: int) -> None:
     ans = input("  Save results to a file? [y/n]: ").strip().lower()
     if ans != "y":
         return
@@ -763,7 +848,7 @@ def _save_prompt(hits: list[dict], query_original: str, query_llm: str,
     print(f"  [INFO] Saved → {path}")
 
 
-def run_interactive(first_query: str, vocabs: set[str] | None, topk: int) -> None:
+def run_interactive(first_query: str, vocabs: list[str] | None, topk: int) -> None:
     """Interactive search loop with LLM correction applied to every query."""
     query = first_query
     while True:
@@ -801,6 +886,12 @@ def run_interactive(first_query: str, vocabs: set[str] | None, topk: int) -> Non
 # ENTRY POINT
 # ════════════════════════════════════════════════════════════════════
 
+def _topk(value: str) -> int:
+    if not value.strip().isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number, 1 or more (got {value!r})")
+    return int(value)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="SapBERT biomedical concept search with Qwen2-7B LLM query correction",
@@ -813,11 +904,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--csv", metavar="FILE",
-        help="Run in batch mode over a CSV file.",
+        help="Run in batch mode over a CSV or Excel (.xlsx) file.",
     )
     p.add_argument(
         "--header", metavar="COL",
-        help="Column name in the CSV that contains the queries (required with --csv).",
+        help="Column name in the file that contains the queries (required with --csv).",
     )
     p.add_argument(
         "--output", metavar="FILE",
@@ -826,16 +917,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--vocab", metavar="VOCAB", nargs="+", default=["concept"],
         help=(
-            "One or more UMLS vocabularies to filter results to.\n"
-            "Accepts shorthand aliases or canonical SABs, e.g.:\n"
+            "One or more UMLS vocabularies, in capitals or not, e.g.:\n"
             "  --vocab snomed\n"
-            "  --vocab snomed hpo icd10\n"
-            f"Known aliases: {', '.join(sorted(VOCAB_ALIASES))}\n"
-            "Default: concept (CUI-level search, no vocab filter)."
+            "  --vocab snomed meddra icd10\n"
+            "  --vocab concept snomed    (concepts with their SNOMED CT codes)\n"
+            "Default: concept (CUI-level search, no vocab filter).\n"
+            "Short names:\n"
+            + textwrap.fill(", ".join(f"{k}={v}" for k, v in VOCAB_ALIASES.items()), 54, initial_indent="  ",
+                            subsequent_indent="  ") + "\n"
+            "UMLS names (icd10 means ICD10CM; use icd10who for ICD10):\n"
+            + textwrap.fill(", ".join(UMLS_SABS), 54, initial_indent="  ",
+                            subsequent_indent="  ", break_on_hyphens=False)
         ),
     )
     p.add_argument(
-        "--topk", metavar="N", type=int, default=DEFAULT_TOPK,
+        "--topk", metavar="N", type=_topk, default=DEFAULT_TOPK,
         help=f"Number of top hits to return, ranked by score (default: {DEFAULT_TOPK}).",
     )
     p.add_argument(
@@ -863,8 +959,7 @@ if __name__ == "__main__":
         ENABLE_LLM_CORRECTION = True
 
     vocabs = resolve_vocabs(args.vocab)
-    vocab_label = ", ".join(sorted(vocabs)) if vocabs else "concept"
-    print(f"[CFG] vocab       = {vocab_label}")
+    print(f"[CFG] vocab       = {', '.join(vocabs)}")
     print(f"[CFG] topk        = {args.topk}")
     print(f"[CFG] llm_correct = {'ON' if ENABLE_LLM_CORRECTION else 'OFF'} ({LLM_MODEL_ID})")
     print(f"[CFG] index       = {args.index}")
@@ -875,14 +970,18 @@ if __name__ == "__main__":
             parser.error("--header is required when using --csv")
         if not args.output:
             parser.error("--output is required when using --csv")
+        queries = read_input(args.csv, args.header)   # checked before the slow loading
 
     load_resources(args.index, args.meta)
 
     if args.query is not None:
-        run_interactive(args.query, vocabs=vocabs, topk=args.topk)
+        try:
+            run_interactive(args.query, vocabs=vocabs, topk=args.topk)
+        except (EOFError, KeyboardInterrupt):         # Ctrl-D or Ctrl-C
+            print("\n\n  Bye.\n")
 
     else:  # --csv mode
         print(f"[CFG] csv    = {args.csv}")
         print(f"[CFG] header = {args.header}")
         print(f"[CFG] output = {args.output}")
-        process_file(args.csv, args.header, args.output, vocabs=vocabs, topk=args.topk)
+        process_file(queries, args.header, args.output, vocabs=vocabs, topk=args.topk)
